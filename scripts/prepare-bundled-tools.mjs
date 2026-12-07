@@ -21,7 +21,9 @@ const platform = target.includes("apple-darwin")
   ? "darwin"
   : target.includes("windows")
     ? "win32"
-    : process.platform;
+    : target.includes("linux")
+      ? "linux"
+      : process.platform;
 const architecture = target.startsWith("aarch64-") || target.startsWith("arm64-")
   ? "arm64"
   : target.startsWith("x86_64-")
@@ -30,12 +32,15 @@ const architecture = target.startsWith("aarch64-") || target.startsWith("arm64-"
       ? "arm64"
       : "x64";
 const ytdlpVersion = "2026.10.21";
-const windowsFfmpegRelease = "autobuild-2026-10-22-13-06";
 const toolSetVersion = platform === "darwin"
-  ? `ffmpeg-macos-9.0.1-1-ytdlp-${ytdlpVersion}`
-  : `ffmpeg-windows-${windowsFfmpegRelease}-ytdlp-${ytdlpVersion}`;
+  ? `ffmpeg-macos-9.0.1-network-lgpl-mozilla-ca-ytdlp-${ytdlpVersion}`
+  : `ffmpeg-${platform}-btbn-lgpl-shared-v1-mozilla-ca-ytdlp-${ytdlpVersion}`;
 const ytdlpRelease = `https://github.com/yt-dlp/yt-dlp/releases/download/${ytdlpVersion}`;
-const ytdlpAsset = platform === "darwin" ? "yt-dlp_macos" : architecture === "arm64" ? "yt-dlp_arm64.exe" : "yt-dlp.exe";
+const ytdlpAsset = platform === "darwin"
+  ? "yt-dlp_macos"
+  : platform === "linux"
+    ? architecture === "arm64" ? "yt-dlp_linux_aarch64" : "yt-dlp_linux"
+    : architecture === "arm64" ? "yt-dlp_arm64.exe" : "yt-dlp.exe";
 const executableSuffix = platform === "win32" ? ".exe" : "";
 
 function log(message) {
@@ -55,8 +60,10 @@ function prepareDirectory() {
   const ytDlpPath = path.join(toolsRoot, "yt-dlp", `yt-dlp${executableSuffix}`);
   const ffmpegPath = path.join(toolsRoot, "ffmpeg", "bin", `ffmpeg${executableSuffix}`);
   const ffprobePath = path.join(toolsRoot, "ffmpeg", "bin", `ffprobe${executableSuffix}`);
+  const caBundlePath = path.join(toolsRoot, "ffmpeg", "certificates", "cacert.pem");
   if (process.env.MINEFIA_FORCE_TOOL_REFRESH !== "1"
       && existsSync(ytDlpPath) && existsSync(ffmpegPath) && existsSync(ffprobePath)
+      && existsSync(caBundlePath)
       && existsSync(targetMarker) && readFileSync(targetMarker, "utf8") === expectedMarker) {
     log(`Reusing staged tools for ${platform}/${architecture}. Set MINEFIA_FORCE_TOOL_REFRESH=1 to redownload.`);
     return true;
@@ -70,48 +77,31 @@ function prepareDirectory() {
 }
 
 function ensureMacFfmpeg() {
-  const packageName = `@dfloresc/ffmpeg-macos-lgpl-${architecture}`;
-  const packageDir = path.join(projectRoot, "node_modules", "@dfloresc", `ffmpeg-macos-lgpl-${architecture}`);
-  if (!existsSync(path.join(packageDir, "bin", "ffmpeg"))) {
-    throw new Error(`Missing ${packageName}. Run npm install before building.`);
-  }
-  cpSync(path.join(packageDir, "bin"), path.join(toolsRoot, "ffmpeg", "bin"), { recursive: true });
-  cpSync(path.join(packageDir, "lib"), path.join(toolsRoot, "ffmpeg", "lib"), { recursive: true });
-  cpSync(path.join(packageDir, "LICENSES"), path.join(toolsRoot, "ffmpeg", "LICENSES"), { recursive: true });
-  for (const file of ["BUILDINFO.txt", "README.md"]) {
-    cpSync(path.join(packageDir, file), path.join(toolsRoot, "ffmpeg", file));
-  }
+  const targetTriple = architecture === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
+  const result = spawnSync("bash", [
+    path.join(projectRoot, "scripts", "build-network-ffmpeg-macos.sh"),
+    targetTriple,
+  ], { stdio: "inherit" });
+  if (result.status !== 0) throw new Error(`Could not build network-enabled LGPL FFmpeg for ${targetTriple}.`);
+
+  const outputDir = path.join(projectRoot, "src-tauri", "target", "ffmpeg-network", targetTriple, "output");
+  cpSync(path.join(outputDir, "bin"), path.join(toolsRoot, "ffmpeg", "bin"), { recursive: true });
+  cpSync(path.join(outputDir, "LICENSES"), path.join(toolsRoot, "ffmpeg", "LICENSES"), { recursive: true });
+  cpSync(path.join(outputDir, "BUILDINFO.txt"), path.join(toolsRoot, "ffmpeg", "BUILDINFO.txt"));
   for (const name of ["ffmpeg", "ffprobe"]) {
     const chmod = spawnSync("chmod", ["755", path.join(toolsRoot, "ffmpeg", "bin", name)]);
     if (chmod.status !== 0) throw new Error(`Could not mark bundled ${name} executable.`);
   }
-  log(`Prepared LGPL FFmpeg ${readFileSync(path.join(packageDir, "BUILDINFO.txt"), "utf8").match(/FFmpeg version: (.+)/)?.[1] ?? ""} (${architecture}).`);
+  log(`Prepared network-enabled LGPL FFmpeg 9.0.1 (${architecture}).`);
 }
 
 async function ensureWindowsFfmpeg() {
-  const releaseTag = windowsFfmpegRelease;
-  const asset = architecture === "arm64"
-    ? "ffmpeg-n9.0-latest-winarm64-lgpl-shared-9.0.zip"
-    : "ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip";
-  const releaseUrl = `https://github.com/BtbN/FFmpeg-Builds/releases/download/${releaseTag}/${asset}`;
-  const apiUrl = `https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/${releaseTag}`;
-  const releaseResponse = await fetch(apiUrl, { headers: { "User-Agent": "Minefia-Audio-build", Accept: "application/vnd.github+json" } });
-  if (!releaseResponse.ok) throw new Error(`Could not verify the pinned FFmpeg release (${releaseResponse.status}).`);
-  const release = await releaseResponse.json();
-  const metadata = release.assets?.find((item) => item.name === asset);
-  if (!metadata?.digest?.startsWith("sha256:")) {
-    throw new Error(`The pinned FFmpeg release does not publish a SHA-256 digest for ${asset}.`);
-  }
-  const archive = await download(releaseUrl);
-  const actualDigest = createHash("sha256").update(archive).digest("hex");
-  if (actualDigest !== metadata.digest.slice("sha256:".length)) {
-    throw new Error("The downloaded FFmpeg archive failed its SHA-256 check.");
-  }
+  const packageInfo = await downloadLatestBtbNArchive("win", architecture);
 
   const tempDir = mkdtempSync(path.join(os.tmpdir(), "minefia-ffmpeg-"));
   try {
-    const archivePath = path.join(tempDir, asset);
-    writeFileSync(archivePath, archive);
+    const archivePath = path.join(tempDir, packageInfo.asset);
+    writeFileSync(archivePath, packageInfo.archive);
     const extracted = spawnSync("tar", ["-xf", archivePath, "-C", tempDir], { stdio: "inherit" });
     if (extracted.status !== 0) throw new Error("Could not unpack the LGPL FFmpeg archive (tar failed).");
     const binDir = findDirectoryWith(tempDir, "ffmpeg.exe");
@@ -128,16 +118,111 @@ async function ensureWindowsFfmpeg() {
     );
     writeFileSync(
       path.join(path.dirname(licenseDir), "NOTICE.txt"),
-      `FFmpeg LGPL shared build from BtbN/FFmpeg-Builds (${releaseTag}).\nSee BUILDINFO.txt for the exact release asset and source references.\n`,
+      `FFmpeg LGPL shared build from BtbN/FFmpeg-Builds (${packageInfo.releaseTag}).\nSee BUILDINFO.txt for the exact release asset and source references.\n`,
     );
     writeFileSync(
       path.join(toolsRoot, "ffmpeg", "BUILDINFO.txt"),
-      `FFmpeg LGPL shared build\nRelease: ${releaseTag}\nAsset: ${asset}\nSHA-256: ${actualDigest}\nSource/build project: https://github.com/BtbN/FFmpeg-Builds/tree/${releaseTag}\nFFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/n9.0\n\nThis is an LGPL shared build. The archive's adjacent DLLs are required and are bundled with ffmpeg.exe and ffprobe.exe.\n`,
+      `FFmpeg LGPL shared build\nRelease: ${packageInfo.releaseTag}\nAsset: ${packageInfo.asset}\nSHA-256: ${packageInfo.actualDigest}\nSource/build project: https://github.com/BtbN/FFmpeg-Builds/tree/${packageInfo.releaseTag}\nFFmpeg source: https://github.com/FFmpeg/FFmpeg\n\nThis is an LGPL shared build. The archive's adjacent DLLs are bundled with ffmpeg.exe and ffprobe.exe.\n`,
     );
     log(`Prepared checksum-verified LGPL FFmpeg (${architecture}).`);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+  verifyNetworkCapabilities(path.join(toolsRoot, "ffmpeg", "bin", "ffprobe.exe"));
+}
+
+async function ensureLinuxFfmpeg() {
+  const packageInfo = await downloadLatestBtbNArchive("linux", architecture);
+
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "minefia-ffmpeg-"));
+  try {
+    const archivePath = path.join(tempDir, packageInfo.asset);
+    writeFileSync(archivePath, packageInfo.archive);
+    const extracted = spawnSync("tar", ["-xf", archivePath, "-C", tempDir], { stdio: "inherit" });
+    if (extracted.status !== 0) throw new Error("Could not unpack the LGPL FFmpeg archive (tar failed).");
+    const binDir = findDirectoryWith(tempDir, "ffmpeg");
+    if (!binDir || !existsSync(path.join(binDir, "ffprobe"))) {
+      throw new Error("The downloaded archive did not contain ffmpeg and ffprobe binaries.");
+    }
+    cpSync(binDir, path.join(toolsRoot, "ffmpeg", "bin"), { recursive: true });
+
+    const archiveRoot = path.dirname(binDir);
+    const libDir = path.join(archiveRoot, "lib");
+    if (!existsSync(libDir) || readdirSync(libDir).length === 0) {
+      throw new Error("The Linux shared FFmpeg archive did not contain its required lib directory.");
+    }
+    cpSync(libDir, path.join(toolsRoot, "ffmpeg", "lib"), { recursive: true, dereference: true });
+    copyLicenseFiles(archiveRoot, path.join(toolsRoot, "ffmpeg", "LICENSES", "upstream"));
+    const licenseDir = path.join(toolsRoot, "ffmpeg", "LICENSES", "ffmpeg");
+    mkdirSync(licenseDir, { recursive: true });
+    writeFileSync(
+      path.join(licenseDir, "COPYING.LGPLv2.1"),
+      await download("https://raw.githubusercontent.com/FFmpeg/FFmpeg/n9.0/COPYING.LGPLv2.1"),
+    );
+    writeFileSync(
+      path.join(toolsRoot, "ffmpeg", "BUILDINFO.txt"),
+      `FFmpeg LGPL shared build\nRelease: ${packageInfo.releaseTag}\nAsset: ${packageInfo.asset}\nSHA-256: ${packageInfo.actualDigest}\nSource/build project: https://github.com/BtbN/FFmpeg-Builds/tree/${packageInfo.releaseTag}\nFFmpeg source: https://github.com/FFmpeg/FFmpeg\n\nLinux shared libraries are bundled beside the tools under ../lib. The binary's RUNPATH resolves these libraries relative to its own location.\n`,
+    );
+    log(`Prepared checksum-verified LGPL FFmpeg (${architecture}, Linux).`);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+  verifyNetworkCapabilities(path.join(toolsRoot, "ffmpeg", "bin", "ffprobe"));
+}
+
+async function downloadLatestBtbNArchive(platformName, targetArchitecture) {
+  const targetName = platformName === "win"
+    ? targetArchitecture === "arm64" ? "winarm64" : "win64"
+    : targetArchitecture === "arm64" ? "linuxarm64" : "linux64";
+  const extension = platformName === "win" ? "zip" : "tar.xz";
+  const escapedExtension = extension.replaceAll(".", "\\.");
+  const assetPattern = new RegExp(`^ffmpeg-N-.*-${targetName}-lgpl-shared\\.${escapedExtension}$`);
+  const releasesResponse = await fetch("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=100", {
+    headers: { "User-Agent": "Minefia-Audio-build", Accept: "application/vnd.github+json" },
+  });
+  if (!releasesResponse.ok) throw new Error(`Could not list BtbN FFmpeg releases (${releasesResponse.status}).`);
+  const releases = await releasesResponse.json();
+  const release = releases.find((item) => item.assets?.some((asset) => assetPattern.test(asset.name)));
+  if (!release) throw new Error(`No BtbN LGPL shared FFmpeg release was found for ${targetName}.`);
+  const metadata = release.assets.find((item) => assetPattern.test(item.name));
+  if (!metadata?.digest?.startsWith("sha256:")) {
+    throw new Error(`BtbN release ${release.tag_name} does not publish a SHA-256 digest for ${metadata?.name ?? targetName}.`);
+  }
+  const archive = await download(metadata.browser_download_url);
+  const actualDigest = createHash("sha256").update(archive).digest("hex");
+  if (actualDigest !== metadata.digest.slice("sha256:".length)) {
+    throw new Error(`The downloaded ${metadata.name} archive failed its SHA-256 check.`);
+  }
+  log(`Selected BtbN ${targetName} LGPL shared build ${release.tag_name}: ${metadata.name}.`);
+  return { archive, asset: metadata.name, actualDigest, releaseTag: release.tag_name };
+}
+
+function verifyNetworkCapabilities(ffprobePath) {
+  const isLinuxGlibcHost = platform !== "linux" || Boolean(process.report?.getReport?.().header?.glibcVersionRuntime);
+  const isNativeTarget = platform === process.platform
+    && architecture === (process.arch === "arm64" ? "arm64" : "x64")
+    && isLinuxGlibcHost;
+  if (!isNativeTarget) {
+    log(`Runtime protocol check skipped: ${platform}/${architecture} binary cannot run on this ${process.platform}/${process.arch} build host.`);
+    return;
+  }
+
+  const protocolsResult = spawnSync(ffprobePath, ["-protocols"], { encoding: "utf8" });
+  if (protocolsResult.error || protocolsResult.status !== 0) {
+    throw new Error(`Could not run bundled ffprobe to check network protocols: ${protocolsResult.error?.message ?? protocolsResult.stderr}`);
+  }
+  const demuxersResult = spawnSync(ffprobePath, ["-demuxers"], { encoding: "utf8" });
+  if (demuxersResult.error || demuxersResult.status !== 0) {
+    throw new Error(`Could not run bundled ffprobe to check HLS support: ${demuxersResult.error?.message ?? demuxersResult.stderr}`);
+  }
+  const protocols = protocolsResult.stdout.split(/\r?\n/).map((line) => line.trim());
+  for (const required of ["http", "https", "tcp", "tls"]) {
+    if (!protocols.includes(required)) throw new Error(`Bundled ffprobe is missing required network protocol: ${required}.`);
+  }
+  if (!demuxersResult.stdout.split(/\r?\n/).some((line) => /\s+hls\s/.test(line))) {
+    throw new Error("Bundled ffprobe is missing the HLS demuxer.");
+  }
+  log("Verified ffprobe HTTP/HTTPS/TLS protocols and HLS demuxer on the native build host.");
 }
 
 function findDirectoryWith(root, filename) {
@@ -186,9 +271,43 @@ async function prepareYtDlp() {
   log(`Prepared checksum-verified yt-dlp ${ytdlpVersion} (${architecture}).`);
 }
 
+async function prepareCaBundle() {
+  const certificateDirectory = path.join(toolsRoot, "ffmpeg", "certificates");
+  mkdirSync(certificateDirectory, { recursive: true });
+
+  // OpenSSL does not automatically use the macOS Keychain. Bundle curl's
+  // Mozilla-derived CA roots and verify the downloaded PEM with its checksum.
+  const [bundle, checksum] = await Promise.all([
+    download("https://curl.se/ca/cacert.pem"),
+    download("https://curl.se/ca/cacert.pem.sha256"),
+  ]);
+  const expectedDigest = checksum.toString("utf8").match(/\b([a-f0-9]{64})\b/i)?.[1]?.toLowerCase();
+  if (!expectedDigest) throw new Error("The CA bundle publisher did not provide a valid SHA-256 checksum.");
+  const actualDigest = createHash("sha256").update(bundle).digest("hex");
+  if (actualDigest !== expectedDigest) throw new Error("The downloaded CA certificate bundle failed its SHA-256 check.");
+  const pem = bundle.toString("utf8");
+  const certificateCount = pem.match(/-----BEGIN CERTIFICATE-----/g)?.length ?? 0;
+  if (bundle.length < 100_000 || certificateCount < 50) {
+    throw new Error("The downloaded CA certificate bundle is unexpectedly small or incomplete.");
+  }
+
+  writeFileSync(path.join(certificateDirectory, "cacert.pem"), bundle);
+  writeFileSync(
+    path.join(certificateDirectory, "BUILDINFO.txt"),
+    `Mozilla-derived CA certificate bundle from curl.se/ca/cacert.pem\nSHA-256: ${actualDigest}\nCertificates: ${certificateCount}\nLicense: Mozilla Public License 2.0 (MPL-2.0)\nSource and license details: https://curl.se/docs/caextract.html\n`,
+  );
+  const licenseDirectory = path.join(toolsRoot, "ffmpeg", "LICENSES");
+  mkdirSync(licenseDirectory, { recursive: true });
+  writeFileSync(
+    path.join(licenseDirectory, "CA-BUNDLE-MPL-2.0.txt"),
+    "The CA bundle is extracted from Mozilla's trusted CA store and distributed by curl.se. It is licensed under the Mozilla Public License 2.0 (MPL-2.0). See https://curl.se/docs/caextract.html and https://www.mozilla.org/en-US/MPL/2.0/.\n",
+  );
+  log(`Prepared SHA-256-verified Mozilla CA bundle (${certificateCount} certificates).`);
+}
+
 async function main() {
-  if (platform !== "darwin" && platform !== "win32") {
-    throw new Error(`Bundled tools are prepared for macOS and Windows, not ${platform}.`);
+  if (platform !== "darwin" && platform !== "win32" && platform !== "linux") {
+    throw new Error(`Bundled tools are prepared for macOS, Windows, and Linux, not ${platform}.`);
   }
   if (platform === "win32" && architecture !== "x64" && architecture !== "arm64") {
     throw new Error(`Unsupported Windows architecture: ${architecture}.`);
@@ -196,11 +315,22 @@ async function main() {
   if (platform === "darwin" && architecture !== "x64" && architecture !== "arm64") {
     throw new Error(`Unsupported macOS architecture: ${architecture}.`);
   }
+  if (platform === "linux" && architecture !== "x64" && architecture !== "arm64") {
+    throw new Error(`Unsupported Linux architecture: ${architecture}.`);
+  }
+  if (platform === "linux" && target && !target.endsWith("linux-gnu")) {
+    throw new Error(`Bundled Linux FFmpeg currently targets glibc Linux, not ${target}.`);
+  }
+  if (platform === "linux" && !target && !process.report?.getReport?.().header?.glibcVersionRuntime) {
+    throw new Error("Bundled Linux FFmpeg requires glibc; musl-based Linux is not currently supported.");
+  }
 
   if (prepareDirectory()) return;
   if (platform === "darwin") ensureMacFfmpeg();
-  else await ensureWindowsFfmpeg();
+  else if (platform === "win32") await ensureWindowsFfmpeg();
+  else await ensureLinuxFfmpeg();
   await prepareYtDlp();
+  await prepareCaBundle();
   writeFileSync(path.join(toolsRoot, ".target-version"), `${platform}/${architecture}/${toolSetVersion}`);
   log(`Tools staged under ${path.relative(projectRoot, toolsRoot)} for ${platform}/${architecture}.`);
 }

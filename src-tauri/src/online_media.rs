@@ -35,6 +35,10 @@ const MAX_PARALLEL_DOWNLOADS: usize = 20;
 const MAX_PARALLEL_PER_HOST: usize = 10;
 
 #[derive(Debug, Error)]
+
+// 録音の時最後まで行ってない。途中で切れてる？
+//録音だけも用意する。まだtranscriptを作らないaudio recording。
+
 pub enum OnlineMediaError {
     #[error("Enter a valid public HTTP or HTTPS media URL.")]
     InvalidUrl,
@@ -422,7 +426,7 @@ pub async fn inspect(
             "Reading the HLS playlist and checking its audio variants.",
         );
         validate_hls_children(url, cancel).await?;
-        let (title, candidates) = inspect_hls(url, cancel).await?;
+        let (title, candidates) = inspect_hls(app, url, cancel).await?;
         let candidate = choose_candidate(candidates.clone()).ok_or(OnlineMediaError::NoAudio)?;
         let media_url = candidate.url.clone();
         return Ok(to_info(
@@ -520,20 +524,40 @@ pub async fn inspect(
                     found.master_playlists.len()
                 ),
             );
-            if let Ok((_, mut candidates)) = inspect_hls(master, cancel).await {
-                candidates.truncate(remaining_capacity);
-                for candidate in &mut candidates {
-                    candidate.id = format!("page-hls-{index}-{}", candidate.id);
-                    candidate.source_label = Some(format!(
-                        "HLS playlist {:02} · {}",
+            match inspect_hls(app, master, cancel).await {
+                Ok((_, mut candidates)) => {
+                    emit_technical_log(
+                        app,
+                        "HLS",
+                        format!(
+                            "Playlist {} produced {} usable format(s).",
+                            index + 1,
+                            candidates.len()
+                        ),
+                    );
+                    candidates.truncate(remaining_capacity);
+                    for candidate in &mut candidates {
+                        candidate.id = format!("page-hls-{index}-{}", candidate.id);
+                        candidate.source_label = Some(format!(
+                            "HLS playlist {:02} · {}",
+                            index + 1,
+                            safe_source_name(master)
+                        ));
+                    }
+                    if first_hls_candidate.is_none() {
+                        first_hls_candidate = choose_candidate(candidates.clone());
+                    }
+                    page_candidates.extend(candidates);
+                }
+                Err(error) => emit_technical_log(
+                    app,
+                    "HLS",
+                    format!(
+                        "Playlist {} could not produce a usable format: {}",
                         index + 1,
-                        safe_source_name(master)
-                    ));
-                }
-                if first_hls_candidate.is_none() {
-                    first_hls_candidate = choose_candidate(candidates.clone());
-                }
-                page_candidates.extend(candidates);
+                        safe_error_for_url(&error.to_string(), master)
+                    ),
+                ),
             }
         }
         if cancel.load(Ordering::Acquire) {
@@ -990,6 +1014,21 @@ fn safe_source_name(value: &str) -> String {
         .unwrap_or_else(|| "media source".into())
 }
 
+fn safe_media_url_for_log(value: &str) -> String {
+    safe_source_name(value)
+}
+
+fn safe_error_for_url(message: &str, url: &str) -> String {
+    let safe_url = safe_media_url_for_log(url);
+    let escaped_url = url.replace("://", "\\://");
+    message
+        .replace(url, &safe_url)
+        .replace(&escaped_url, &safe_url)
+        .chars()
+        .take(500)
+        .collect()
+}
+
 async fn yt_dlp_metadata(
     url: &str,
     cancel: Option<&AtomicBool>,
@@ -1392,6 +1431,7 @@ fn parse_ytdlp_headers(value: Option<&Value>) -> HashMap<String, String> {
 }
 
 async fn inspect_hls(
+    app: &tauri::AppHandle,
     url: &str,
     cancel: &AtomicBool,
 ) -> Result<(Option<String>, Vec<Candidate>), OnlineMediaError> {
@@ -1403,6 +1443,93 @@ async fn inspect_hls(
         ));
     }
     let lines = body.lines().map(str::trim).collect::<Vec<_>>();
+    let audio_rendition_count = lines
+        .iter()
+        .filter(|line| {
+            line.starts_with("#EXT-X-MEDIA:") && attr(line, "TYPE").as_deref() == Some("AUDIO")
+        })
+        .count();
+    let variant_count = lines
+        .iter()
+        .filter(|line| line.starts_with("#EXT-X-STREAM-INF:"))
+        .count();
+    emit_technical_log(
+        app,
+        "HLS",
+        format!("Read playlist {}: {audio_rendition_count} separate audio rendition(s), {variant_count} stream variant(s).", safe_media_url_for_log(url)),
+    );
+    let required_protocol = reqwest::Url::parse(url)
+        .ok()
+        .map(|parsed| parsed.scheme().to_owned());
+    if let Some(required_protocol) = required_protocol {
+        match ffprobe_input_protocols(cancel).await {
+            Ok(Some((protocols, network_disabled)))
+                if !protocols.contains(&required_protocol) =>
+            {
+                emit_technical_log(
+                    app,
+                    "Tool check",
+                    format!(
+                        "Selected ffprobe does not provide the required {required_protocol} input protocol. Available input protocols: {}.{}",
+                        if protocols.is_empty() {
+                            "none reported".to_owned()
+                        } else {
+                            protocols.iter().cloned().collect::<Vec<_>>().join(", ")
+                        },
+                        if network_disabled {
+                            " Its build configuration includes --disable-network."
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                let summary = match inspect_hls_child_manifests(app, url, &lines, cancel).await {
+                    Ok((checked, reachable, segments)) => format!(
+                        "Checked {checked} referenced child playlist(s); {reachable} returned valid HLS indexes with {segments} listed media part(s)."
+                    ),
+                    Err(error) => format!(
+                        "Could not finish checking child indexes: {}",
+                        safe_error_for_url(&error.to_string(), url)
+                    ),
+                };
+                emit_technical_log(app, "HLS", summary);
+                let detail = if network_disabled {
+                    format!(
+                        "The master playlist was fetched, but the selected ffprobe was built with --disable-network and cannot inspect remote {required_protocol} HLS variants. The child-index check is recorded above; this is an FFmpeg build limitation, not evidence that an index playlist is missing."
+                    )
+                } else {
+                    format!(
+                        "The master playlist was fetched, but the selected ffprobe does not list {required_protocol} as an input protocol and cannot inspect remote HLS variants. The child-index check is recorded above; this does not mean an index playlist is missing."
+                    )
+                };
+                return Err(OnlineMediaError::Inspect(format!(
+                    "FFPROBE_NETWORK_PROTOCOL_MISSING: {detail}"
+                )));
+            }
+            Ok(Some((protocols, _))) => emit_technical_log(
+                app,
+                "Tool check",
+                format!(
+                    "Selected ffprobe supports {required_protocol} input; available protocols: {}.",
+                    protocols.iter().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            ),
+            Ok(None) => emit_technical_log(
+                app,
+                "Tool check",
+                "Could not read ffprobe input protocol capabilities; continuing with per-variant inspection.",
+            ),
+            Err(error @ OnlineMediaError::Canceled) => return Err(error),
+            Err(error) => emit_technical_log(
+                app,
+                "Tool check",
+                format!(
+                    "Could not check ffprobe capabilities: {}. Continuing with per-variant inspection.",
+                    error
+                ),
+            ),
+        }
+    }
     let mut candidates = Vec::new();
     let mut audio_index = 0usize;
     for line in &lines {
@@ -1412,12 +1539,46 @@ async fn inspect_hls(
         if line.starts_with("#EXT-X-MEDIA:") && attr(line, "TYPE").as_deref() == Some("AUDIO") {
             if let Some(uri) = attr(line, "URI") {
                 if audio_index < MAX_HLS_CHILDREN {
-                    let media_url =
-                        resolve_public_redirects(&resolve_url(url, &uri)?, cancel).await?;
+                    let child_url = resolve_url(url, &uri)?;
+                    emit_technical_log(
+                        app,
+                        "HLS",
+                        format!(
+                            "Checking audio index {} at {}.",
+                            audio_index + 1,
+                            safe_media_url_for_log(&child_url)
+                        ),
+                    );
+                    let media_url = match resolve_public_redirects(&child_url, cancel).await {
+                        Ok(media_url) => media_url,
+                        Err(error) => {
+                            emit_technical_log(
+                                app,
+                                "HLS",
+                                format!(
+                                    "Audio index {} could not be reached: {}",
+                                    audio_index + 1,
+                                    safe_error_for_url(&error.to_string(), &child_url)
+                                ),
+                            );
+                            return Err(error);
+                        }
+                    };
                     if looks_like_hls(&media_url) {
-                        validate_hls_children(&media_url, cancel).await?;
+                        if let Err(error) = validate_hls_children(&media_url, cancel).await {
+                            emit_technical_log(
+                                app,
+                                "HLS",
+                                format!(
+                                    "Audio index {} manifest validation failed: {}",
+                                    audio_index + 1,
+                                    safe_error_for_url(&error.to_string(), &media_url)
+                                ),
+                            );
+                            return Err(error);
+                        }
                     }
-                    if let Ok(candidate) = probe_candidate(
+                    match probe_candidate(
                         &media_url,
                         &format!("hls-audio-{audio_index}"),
                         Some(media_url.clone()),
@@ -1426,9 +1587,12 @@ async fn inspect_hls(
                     )
                     .await
                     {
-                        if candidate.audio_only {
+                        Ok(candidate) if candidate.audio_only => {
+                            emit_technical_log(app, "HLS", format!("Audio index {} is readable and contains audio.", audio_index + 1));
                             candidates.push(candidate);
                         }
+                        Ok(_) => emit_technical_log(app, "HLS", format!("Audio index {} was readable but did not contain an audio-only stream.", audio_index + 1)),
+                        Err(error) => emit_technical_log(app, "HLS", format!("Audio index {} probe failed: {}", audio_index + 1, safe_error_for_url(&error.to_string(), &media_url))),
                     }
                     audio_index += 1;
                 }
@@ -1449,12 +1613,46 @@ async fn inspect_hls(
                     .and_then(|value| value.split('x').last()?.parse().ok());
             } else if !line.is_empty() && !line.starts_with('#') && pending_variant {
                 if variant_index < MAX_HLS_CHILDREN {
-                    let media_url =
-                        resolve_public_redirects(&resolve_url(url, line)?, cancel).await?;
+                    let child_url = resolve_url(url, line)?;
+                    emit_technical_log(
+                        app,
+                        "HLS",
+                        format!(
+                            "Checking stream variant {} at {}.",
+                            variant_index + 1,
+                            safe_media_url_for_log(&child_url)
+                        ),
+                    );
+                    let media_url = match resolve_public_redirects(&child_url, cancel).await {
+                        Ok(media_url) => media_url,
+                        Err(error) => {
+                            emit_technical_log(
+                                app,
+                                "HLS",
+                                format!(
+                                    "Stream variant {} could not be reached: {}",
+                                    variant_index + 1,
+                                    safe_error_for_url(&error.to_string(), &child_url)
+                                ),
+                            );
+                            return Err(error);
+                        }
+                    };
                     if looks_like_hls(&media_url) {
-                        validate_hls_children(&media_url, cancel).await?;
+                        if let Err(error) = validate_hls_children(&media_url, cancel).await {
+                            emit_technical_log(
+                                app,
+                                "HLS",
+                                format!(
+                                    "Stream variant {} manifest validation failed: {}",
+                                    variant_index + 1,
+                                    safe_error_for_url(&error.to_string(), &media_url)
+                                ),
+                            );
+                            return Err(error);
+                        }
                     }
-                    if let Ok(candidate) = probe_candidate(
+                    match probe_candidate(
                         &media_url,
                         &format!("hls-variant-{variant_index}"),
                         Some(media_url.clone()),
@@ -1463,9 +1661,12 @@ async fn inspect_hls(
                     )
                     .await
                     {
-                        if candidate.has_video || candidate.audio_only {
+                        Ok(candidate) if candidate.has_video || candidate.audio_only => {
+                            emit_technical_log(app, "HLS", format!("Stream variant {} is readable; audio stream confirmed.", variant_index + 1));
                             candidates.push(candidate);
                         }
+                        Ok(_) => emit_technical_log(app, "HLS", format!("Stream variant {} was readable but contained no supported audio or video stream.", variant_index + 1)),
+                        Err(error) => emit_technical_log(app, "HLS", format!("Stream variant {} probe failed: {}", variant_index + 1, safe_error_for_url(&error.to_string(), &media_url))),
                     }
                     variant_index += 1;
                 }
@@ -1475,14 +1676,191 @@ async fn inspect_hls(
         }
     }
     if candidates.is_empty() {
+        emit_technical_log(app, "HLS", "No referenced audio index or stream variant was accepted. Falling back to probing the supplied playlist URL itself.");
         let candidate =
-            probe_candidate(url, "hls-index", Some(url.to_owned()), None, cancel).await?;
+            match probe_candidate(url, "hls-index", Some(url.to_owned()), None, cancel).await {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    emit_technical_log(
+                        app,
+                        "HLS",
+                        format!(
+                            "Fallback probe of {} failed: {}",
+                            safe_media_url_for_log(url),
+                            safe_error_for_url(&error.to_string(), url)
+                        ),
+                    );
+                    return Err(error);
+                }
+            };
         if !candidate.audio_only && !candidate.has_video {
             return Err(OnlineMediaError::NoAudio);
         }
         candidates.push(candidate);
     }
     Ok((Some(base_title), candidates))
+}
+
+async fn inspect_hls_child_manifests(
+    app: &tauri::AppHandle,
+    master_url: &str,
+    lines: &[&str],
+    cancel: &AtomicBool,
+) -> Result<(usize, usize, usize), OnlineMediaError> {
+    let mut children = Vec::new();
+    let mut pending_variant = false;
+    for line in lines {
+        if line.starts_with("#EXT-X-MEDIA:") && attr(line, "TYPE").as_deref() == Some("AUDIO") {
+            if let Some(uri) = attr(line, "URI") {
+                children.push(uri);
+            }
+        } else if line.starts_with("#EXT-X-STREAM-INF:") {
+            pending_variant = true;
+        } else if pending_variant && !line.is_empty() && !line.starts_with('#') {
+            children.push((*line).to_owned());
+            pending_variant = false;
+        }
+    }
+
+    let mut checked = 0;
+    let mut reachable = 0;
+    let mut listed_segments = 0;
+    for (index, child) in children.iter().take(MAX_HLS_CHILDREN).enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            return Err(OnlineMediaError::Canceled);
+        }
+        let child_url = resolve_url(master_url, child)?;
+        if !looks_like_hls(&child_url) {
+            emit_technical_log(
+                app,
+                "HLS",
+                format!(
+                    "Child {} is not an .m3u8 URL and was not fetched as an index: {}.",
+                    index + 1,
+                    safe_media_url_for_log(&child_url)
+                ),
+            );
+            continue;
+        }
+        checked += 1;
+        emit_technical_log(
+            app,
+            "HLS",
+            format!(
+                "Fetching child index {} with the app HTTP client: {}.",
+                index + 1,
+                safe_media_url_for_log(&child_url)
+            ),
+        );
+        match fetch_manifest(&child_url, cancel).await {
+            Ok(body) if body.trim_start().starts_with("#EXTM3U") => {
+                reachable += 1;
+                let parts = body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                    .count();
+                listed_segments += parts;
+                emit_technical_log(
+                    app,
+                    "HLS",
+                    format!(
+                        "Child index {} was fetched successfully and lists {parts} media part(s).",
+                        index + 1
+                    ),
+                );
+            }
+            Ok(_) => emit_technical_log(
+                app,
+                "HLS",
+                format!(
+                    "Child {} returned a successful response, but its body is not an HLS playlist.",
+                    index + 1
+                ),
+            ),
+            Err(error @ OnlineMediaError::Canceled) => return Err(error),
+            Err(error) => emit_technical_log(
+                app,
+                "HLS",
+                format!(
+                    "Child index {} request failed: {}",
+                    index + 1,
+                    safe_error_for_url(&error.to_string(), &child_url)
+                ),
+            ),
+        }
+    }
+    Ok((checked, reachable, listed_segments))
+}
+
+async fn ffprobe_input_protocols(
+    cancel: &AtomicBool,
+) -> Result<Option<(BTreeSet<String>, bool)>, OnlineMediaError> {
+    let mut command = ffprobe_command();
+    command
+        .arg("-protocols")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let protocols = match command_output(
+        command,
+        cancel,
+        Duration::from_secs(5),
+        "ffprobe protocol capability check timed out.",
+    )
+    .await
+    {
+        Ok(output) if output.status.success() => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut in_input_section = false;
+            let mut found = BTreeSet::new();
+            for line in text.lines().map(str::trim) {
+                if line.eq_ignore_ascii_case("Input:") {
+                    in_input_section = true;
+                } else if line.eq_ignore_ascii_case("Output:") {
+                    in_input_section = false;
+                } else if in_input_section
+                    && !line.is_empty()
+                    && !line.chars().any(char::is_whitespace)
+                {
+                    found.insert(line.to_ascii_lowercase());
+                }
+            }
+            found
+        }
+        Err(error @ OnlineMediaError::Canceled) => return Err(error),
+        _ => return Ok(None),
+    };
+    if protocols.contains("http") && protocols.contains("https") {
+        return Ok(Some((protocols, false)));
+    }
+
+    let mut version_command = ffprobe_command();
+    version_command
+        .arg("-version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let network_disabled = match command_output(
+        version_command,
+        cancel,
+        Duration::from_secs(5),
+        "ffprobe build information check timed out.",
+    )
+    .await
+    {
+        Ok(output) => format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .contains("--disable-network"),
+        Err(error @ OnlineMediaError::Canceled) => return Err(error),
+        Err(_) => false,
+    };
+    Ok(Some((protocols, network_disabled)))
 }
 
 async fn fetch_manifest(url: &str, cancel: &AtomicBool) -> Result<String, OnlineMediaError> {
@@ -1592,13 +1970,10 @@ async fn probe_candidate(
     )
     .await?;
     if !output.status.success() {
-        return Err(OnlineMediaError::Inspect(
-            String::from_utf8_lossy(&output.stderr)
-                .trim()
-                .chars()
-                .take(400)
-                .collect(),
-        ));
+        return Err(OnlineMediaError::Inspect(safe_error_for_url(
+            String::from_utf8_lossy(&output.stderr).trim(),
+            url,
+        )));
     }
     let parsed: ProbeOutput = serde_json::from_slice(&output.stdout)
         .map_err(|error| OnlineMediaError::Metadata(error.to_string()))?;

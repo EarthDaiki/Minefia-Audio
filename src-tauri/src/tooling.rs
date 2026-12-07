@@ -8,6 +8,25 @@ static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Save Tauri's resource root once so every media path uses the bundled tools first.
 pub fn initialize(resource_dir: PathBuf) {
+    let ca_bundle = resource_dir
+        .join("tools")
+        .join("ffmpeg")
+        .join("certificates")
+        .join("cacert.pem");
+    if ca_bundle.is_file() {
+        // OpenSSL-backed FFmpeg builds do not consistently inherit the host OS
+        // trust store. Give every FFmpeg child process the bundled public roots.
+        env::set_var("SSL_CERT_FILE", &ca_bundle);
+        eprintln!(
+            "[bundled-tools] Configured OpenSSL CA bundle: {}",
+            ca_bundle.display()
+        );
+    } else {
+        eprintln!(
+            "[bundled-tools] Bundled CA certificate file is missing: {}",
+            ca_bundle.display()
+        );
+    }
     let _ = RESOURCE_DIR.set(resource_dir);
 }
 
